@@ -21,13 +21,26 @@ not expire; today's record has a five-minute lifetime so a pre-publication value
 can refresh. Concurrent misses for one key share one upstream task, and a failed
 task is removed so that the next request can retry.
 
-## With another day
+## Version 1.1
 
-I would add a maximum cache size and, for multi-worker deployment, use a shared
-cache rather than one cache per process. I would also reuse one lifespan-managed
-`AsyncClient`, add structured request logging, and query/cache `/v1/currencies`
-so an unknown currency can be distinguished from a historically unavailable
-valid pair.
+The first version listed five improvements for "another day". All are now done:
+
+- **Bounded cache:** each process keeps at most 10,000 rates, least recently used
+  out first.
+- **Shared cache:** `FX_CACHE_PATH` enables a SQLite file shared by all workers on
+  one machine. I chose SQLite over Redis because it needs no extra service. It is
+  optional and can fail without failing a conversion.
+- **One HTTP client:** the app lifespan opens and closes a single `AsyncClient`.
+- **Structured logs:** one JSON line per request, without the amount.
+- **Currency list:** `/v1/currencies` separates `unknown_currency` from
+  `rate_unavailable`. It is checked only after a refusal, because the list shows
+  current currencies and would wrongly reject older ones.
+
+## Next steps
+
+Deploying to several machines would need a network cache such as Redis. Concurrent
+misses are merged per process, so several workers can still fetch the same new rate
+at the same moment. Rate limiting and metrics are also missing.
 
 ## AI tools
 
@@ -35,7 +48,7 @@ I used ChatGPT to reason about the brief, customer impact, and adversarial edge
 cases, and OpenAI Codex to inspect the repository, edit the implementation, and
 run the tests. I verified the critical weekend and series-boundary assumptions
 against live Frankfurter v1 responses, reviewed the generated paths, and kept
-the solution intentionally small.
+the solution intentionally small. Version 1.1 was implemented with Claude.
 
 ## One thing the AI got wrong
 
