@@ -1,6 +1,11 @@
 from __future__ import annotations
 
 import asyncio
+import json
+import logging
+import sqlite3
+from decimal import Decimal
+from pathlib import Path
 from unittest.mock import AsyncMock
 
 import httpx
@@ -8,6 +13,8 @@ import pytest
 from fastapi.testclient import TestClient
 
 import app as fx_app
+from rate_cache import RateRecord, SharedRateCache
+from request_logging import JsonFormatter
 
 
 client = TestClient(fx_app.app)
@@ -17,6 +24,7 @@ client = TestClient(fx_app.app)
 def clear_cache() -> None:
     fx_app._rate_cache.clear()
     fx_app._inflight_requests.clear()
+    fx_app._currencies_cache = None
 
 
 def upstream_response(status_code: int = 200, **kwargs: object) -> httpx.Response:
@@ -599,9 +607,13 @@ def test_total_deadline_stops_dripping_response_and_allows_retry(
             lambda **kwargs: original_client(transport=transport, **kwargs),
         )
         params = {"amount": "250", "from": "EUR", "to": "TRY", "date": "2026-08-28"}
-        async with original_client(
-            transport=httpx.ASGITransport(app=fx_app.app), base_url="http://testserver"
-        ) as api:
+        async with (
+            fx_app.app.router.lifespan_context(fx_app.app),
+            original_client(
+                transport=httpx.ASGITransport(app=fx_app.app),
+                base_url="http://testserver",
+            ) as api,
+        ):
             responses = await asyncio.wait_for(
                 asyncio.gather(
                     api.get("/tools/convert", params=params),
@@ -621,3 +633,219 @@ def test_total_deadline_stops_dripping_response_and_allows_retry(
             assert calls == 2
 
     asyncio.run(exercise())
+
+
+CONVERT_PARAMS = {"amount": "10", "from": "EUR", "to": "TRY", "date": "2026-08-28"}
+CURRENCIES = {"EUR": "Euro", "TRY": "Turkish Lira", "USD": "United States Dollar"}
+
+
+def rate_response() -> httpx.Response:
+    return upstream_response(
+        json={"base": "EUR", "date": "2026-08-28", "rates": {"TRY": 47.1234}}
+    )
+
+
+def test_memory_cache_evicts_the_least_recently_used_rate(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(fx_app, "MAX_CACHE_ENTRIES", 2)
+    request_rate = AsyncMock(side_effect=lambda *_args: rate_response())
+    monkeypatch.setattr(fx_app, "_request_rate", request_rate)
+
+    def ask(day: str) -> None:
+        params = {**CONVERT_PARAMS, "date": day}
+        assert client.get("/tools/convert", params=params).status_code == 200
+
+    for day in ("2026-08-28", "2026-08-29", "2026-08-28", "2026-08-30"):
+        ask(day)
+    assert request_rate.await_count == 3
+    assert len(fx_app._rate_cache) == 2
+
+    ask("2026-08-28")
+    assert request_rate.await_count == 3
+    ask("2026-08-29")
+    assert request_rate.await_count == 4
+
+
+def test_shared_cache_serves_another_process_without_a_new_request(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setenv("FX_CACHE_PATH", str(tmp_path / "rates.db"))
+    request_rate = AsyncMock(side_effect=lambda *_args: rate_response())
+    monkeypatch.setattr(fx_app, "_request_rate", request_rate)
+
+    with TestClient(fx_app.app) as first_worker:
+        first = first_worker.get("/tools/convert", params=CONVERT_PARAMS)
+    fx_app._rate_cache.clear()  # A new process starts with empty memory.
+    with TestClient(fx_app.app) as second_worker:
+        second = second_worker.get("/tools/convert", params=CONVERT_PARAMS)
+        monkeypatch.setenv("FX_UPSTREAM_BASE", "http://another-upstream")
+        fx_app._rate_cache.clear()
+        second_worker.get("/tools/convert", params=CONVERT_PARAMS)
+
+    assert first.status_code == 200
+    assert second.json() == first.json()
+    assert request_rate.await_count == 2  # Only the other upstream was asked.
+
+
+def test_shared_cache_keeps_precision_expires_and_stays_bounded(
+    tmp_path: Path,
+) -> None:
+    path = str(tmp_path / "rates.db")
+    cache = SharedRateCache(path, max_entries=2)
+    day = fx_app.date(2026, 8, 28)
+    record = RateRecord(Decimal("1.000000000004999999999999999999999999"), day)
+
+    cache.put("up", "EUR", "TRY", day, record, None)
+    assert cache.get("up", "EUR", "TRY", day) == (record, None)
+
+    cache.put("up", "EUR", "USD", day, record, 60)
+    found = cache.get("up", "EUR", "USD", day)
+    assert found is not None and 0 < found[1] <= 60
+    cache.put("up", "EUR", "USD", day, record, -1)
+    assert cache.get("up", "EUR", "USD", day) is None
+
+    for target in ("GBP", "CHF"):
+        cache.put("up", "EUR", target, day, record, None)
+    with sqlite3.connect(path) as connection:
+        assert connection.execute("SELECT COUNT(*) FROM rates").fetchone() == (2,)
+    connection.close()
+
+
+def test_broken_shared_cache_does_not_break_conversions(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setattr(
+        fx_app, "_request_rate", AsyncMock(side_effect=lambda *_args: rate_response())
+    )
+
+    monkeypatch.setenv("FX_CACHE_PATH", str(tmp_path / "missing" / "rates.db"))
+    with TestClient(fx_app.app) as api:
+        assert api.get("/tools/convert", params=CONVERT_PARAMS).status_code == 200
+
+    fx_app._rate_cache.clear()
+    path = tmp_path / "rates.db"
+    monkeypatch.setenv("FX_CACHE_PATH", str(path))
+    with TestClient(fx_app.app) as api:
+        with sqlite3.connect(path) as connection:
+            connection.execute("DROP TABLE rates")
+        connection.close()
+        assert api.get("/tools/convert", params=CONVERT_PARAMS).status_code == 200
+
+
+def test_http_client_is_created_once_and_closed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    original_client = httpx.AsyncClient
+    created: list[httpx.AsyncClient] = []
+
+    def make_client(**kwargs: object) -> httpx.AsyncClient:
+        transport = httpx.MockTransport(lambda _request: rate_response())
+        created.append(original_client(transport=transport, **kwargs))
+        return created[-1]
+
+    monkeypatch.setattr(fx_app.httpx, "AsyncClient", make_client)
+    with TestClient(fx_app.app) as api:
+        for day in ("2026-08-28", "2026-08-29"):
+            params = {**CONVERT_PARAMS, "date": day}
+            assert api.get("/tools/convert", params=params).status_code == 200
+        assert not created[0].is_closed
+
+    assert len(created) == 1
+    assert created[0].is_closed
+
+
+@pytest.mark.parametrize(
+    ("target", "currencies", "error_code"),
+    [
+        ("XYZ", upstream_response(json=CURRENCIES), "unknown_currency"),
+        ("USD", upstream_response(json=CURRENCIES), "rate_unavailable"),
+        ("XYZ", upstream_response(500), "rate_unavailable"),
+    ],
+    ids=["unknown-code", "known-code-without-rate", "list-unavailable"],
+)
+def test_refused_rate_explains_whether_the_currency_exists(
+    monkeypatch: pytest.MonkeyPatch,
+    target: str,
+    currencies: httpx.Response,
+    error_code: str,
+) -> None:
+    monkeypatch.setattr(
+        fx_app, "_request_rate", AsyncMock(return_value=upstream_response(404))
+    )
+    monkeypatch.setattr(
+        fx_app, "_request_currencies", AsyncMock(return_value=currencies)
+    )
+
+    response = client.get("/tools/convert", params={**CONVERT_PARAMS, "to": target})
+
+    assert response.status_code == 422
+    assert response.json()["error"] == error_code
+
+
+def test_currency_list_is_cached(monkeypatch: pytest.MonkeyPatch) -> None:
+    now = [1000.0]
+    monkeypatch.setattr(fx_app, "monotonic", lambda: now[0])
+    request_currencies = AsyncMock(
+        side_effect=lambda: upstream_response(json=CURRENCIES)
+    )
+    monkeypatch.setattr(fx_app, "_request_currencies", request_currencies)
+
+    for _ in range(2):
+        response = client.get("/tools/currencies")
+        assert response.status_code == 200
+        assert response.json()["currencies"] == CURRENCIES
+    assert request_currencies.await_count == 1
+
+    now[0] += fx_app.CURRENCIES_TTL_SECONDS
+    client.get("/tools/currencies")
+    assert request_currencies.await_count == 2
+
+
+@pytest.mark.parametrize("body", [b"not-json", b"[]", b"{}", b'{"EUR": 1}'])
+def test_invalid_currency_list_fails_closed(
+    monkeypatch: pytest.MonkeyPatch, body: bytes
+) -> None:
+    monkeypatch.setattr(
+        fx_app,
+        "_request_currencies",
+        AsyncMock(return_value=upstream_response(content=body)),
+    )
+
+    response = client.get("/tools/currencies")
+
+    assert response.status_code == 502
+    assert response.json()["error"] == "invalid_upstream_response"
+
+
+def test_each_request_writes_one_json_log_line_without_the_amount(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    lines: list[str] = []
+
+    class ListHandler(logging.Handler):
+        def emit(self, record: logging.LogRecord) -> None:
+            lines.append(self.format(record))
+
+    handler = ListHandler()
+    handler.setFormatter(JsonFormatter())
+    fx_app.logger.addHandler(handler)
+    monkeypatch.setattr(
+        fx_app, "_request_rate", AsyncMock(side_effect=lambda *_args: rate_response())
+    )
+    try:
+        params = {**CONVERT_PARAMS, "amount": "98765.43"}
+        first = client.get("/tools/convert", params=params)
+        client.get("/tools/convert", params=params)
+        client.get("/tools/convert", params={**params, "to": "EUR"})
+    finally:
+        fx_app.logger.removeHandler(handler)
+
+    entries = [json.loads(line) for line in lines]
+    assert [entry["status"] for entry in entries] == [200, 200, 422]
+    assert [entry.get("cache") for entry in entries] == ["miss", "memory", None]
+    assert entries[2]["error"] == "same_currency"
+    assert entries[0]["from"] == "EUR" and entries[0]["date"] == "2026-08-28"
+    assert entries[0]["request_id"] == first.headers["X-Request-ID"]
+    assert entries[0]["duration_ms"] >= 0
+    assert "98765" not in "".join(lines)
